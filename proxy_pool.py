@@ -34,11 +34,12 @@ TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
 
 # منابع پروکسی
 SOURCES = {
-    'proxyscrape_api': 'https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_free_proxies&proxy_format=protocolipport&format=text&protocol=socks5&country=IR',
-    'geonode_api': 'https://geonode.com/api/proxy-list?limit=100&page=1&sort_by=lastChecked&sort_type=desc&filterUpTime=90&protocols=http,https,socks5&country=IR',
+    'proxifly_ir': 'https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/countries/IR/data.txt',
     'monosans_socks5': 'https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt',
     'monosans_http': 'https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt',
     'proxifly': 'https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt',
+    'proxyscrape_api': 'https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_free_proxies&proxy_format=protocolipport&format=text&protocol=socks5&country=IR',
+    'geonode_api': 'https://geonode.com/api/proxy-list?limit=100&page=1&sort_by=lastChecked&sort_type=desc&filterUpTime=90&protocols=http,https,socks5&country=IR',
 }
 
 # URL تست سلامت - staffing-api.example.com
@@ -46,6 +47,7 @@ HEALTH_CHECK_URL = 'https://staffing-api.example.com/api/seeker/v1/jobs?page=1'
 HEALTH_CHECK_TIMEOUT = 8  # ثانیه
 MAX_POOL_SIZE = 8  # حداکثر تعداد پروکسی سالم در pool
 MIN_POOL_SIZE = 3  # حداقل تعداد پروکسی برای شروع
+LAZY_POOL_SIZE = 40  # تعداد پروکسی تو حالت lazy (شافل شده) برای تست یکی‌یکی
 
 
 @dataclass
@@ -103,10 +105,11 @@ class ProxyPool:
 
     async def find_working_proxy(self, test_func, max_attempts=15):
         """
-        پیدا کردن اولین پروکسی کارکردی با تست زنده.
+        پیدا کردن اولین پروکسی کارکردی با تست زنده (batch موازی).
 
-        به‌جای تست کردن همه پروکسی‌ها، یکی یکی تست می‌کنه و به اولین
-        پروکسی که کار کنه، برمی‌گرده. بسیار سریع‌تر از health check کامل.
+        به‌جای تست یکی‌یکی (که با ۴۰ پروکسی × ۸ ثانیه خیلی طولانی می‌شد)،
+        پروکسی‌ها رو تو batchهای 10تایی به‌صورت موازی تست می‌کنه.
+        تو هر batch اولین پروکسی موفق رو برمی‌گردونه.
 
         Args:
             test_func: یه callable که proxy رو می‌گیره و bool برمی‌گردونه.
@@ -122,32 +125,37 @@ class ProxyPool:
                 return None
 
         candidates = self.proxies[:max_attempts]
-        logger.info(f"🔍 تست {len(candidates)} پروکسی برای پیدا کردن اولین کارکردی...")
+        logger.info(f"🔍 تست {len(candidates)} پروکسی (batch موازی) برای پیدا کردن کارکردی...")
 
-        for i, proxy in enumerate(candidates):
-            try:
-                if asyncio.iscoroutinefunction(test_func):
-                    result = await test_func(proxy)
-                else:
-                    result = await asyncio.get_event_loop().run_in_executor(
-                        None, test_func, proxy
-                    )
+        loop = asyncio.get_event_loop()
+        BATCH = 10
 
-                if result:
+        for batch_start in range(0, len(candidates), BATCH):
+            batch = candidates[batch_start:batch_start + BATCH]
+
+            async def _test_one(proxy):
+                """تست یه پروکسی (sync تو executor)."""
+                try:
+                    if asyncio.iscoroutinefunction(test_func):
+                        result = await test_func(proxy)
+                    else:
+                        result = await loop.run_in_executor(None, test_func, proxy)
+                    return proxy, result
+                except Exception:
+                    return proxy, False
+
+            results = await asyncio.gather(*[_test_one(p) for p in batch])
+
+            for proxy, ok in results:
+                if ok:
                     proxy.is_alive = True
                     proxy.last_success = time.time()
                     proxy.fail_count = 0
-                    logger.info(f"✓ پروکسی شماره {i+1} کار کرد: {proxy.url}")
+                    logger.info(f"✓ پروکسی کار کرد: {proxy.url}")
                     return proxy
                 else:
                     proxy.fail_count += 1
                     proxy.is_alive = False
-                    logger.debug(f"✗ پروکسی شماره {i+1} کار نکرد: {proxy.url}")
-
-            except Exception as e:
-                proxy.fail_count += 1
-                proxy.is_alive = False
-                logger.debug(f"✗ پروکسی {proxy.url} خطا: {e}")
 
         logger.warning(f"❌ هیچ‌کدوم از {len(candidates)} پروکسی کار نکرد!")
         return None
@@ -164,6 +172,7 @@ class ProxyPool:
         # fetch از همه منابع به‌صورت موازی
         all_proxies = []
         tasks = [
+            self._fetch_proxifly_ir(),  # ★ پروکسی‌های ایرانی - اولویت اول
             self._fetch_proxyscrape_api(),
             self._fetch_geonode_api(),
             self._fetch_monosans_socks5(),
@@ -177,6 +186,10 @@ class ProxyPool:
                 all_proxies.extend(result)
             elif isinstance(result, Exception):
                 logger.warning(f"خطا در fetch: {result}")
+
+        # ★ shuffle کل لیست تا هر بار پروکسی‌های مختلفی تست بشن
+        # (قبلاً deterministic بود و اگه ۲۴ تای اول مرده بودن، همیشه fail)
+        random.shuffle(all_proxies)
 
         # dedup
         seen = set()
@@ -195,7 +208,7 @@ class ProxyPool:
 
         if skip_health_check:
             # فقط fetch کن، بدون تست (برای lazy mode)
-            self.proxies = unique_proxies[:MAX_POOL_SIZE * 3]  # نگه‌داشتن تعداد بیشتر
+            self.proxies = unique_proxies[:LAZY_POOL_SIZE]  # نگه‌داشتن تعداد بیشتر (شافل شده)
             for p in self.proxies:
                 p.is_alive = True  # فرض می‌کنیم سالمه، تست بعداً
             self.last_refresh = time.time()
@@ -341,6 +354,41 @@ class ProxyPool:
             logger.warning(f"خطا در monosans http: {e}")
             return []
 
+    async def _fetch_proxifly_ir(self) -> List[Proxy]:
+        """Fetch از proxifly - فقط پروکسی‌های ایرانی (geolocation IR).
+
+        فرمت: protocol://ip:port (مثل socks4://1.2.3.4:5678)
+        این منبع دقیق‌ترین لیست پروکسی‌های ایرانیه.
+        """
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(SOURCES['proxifly_ir'], timeout=15) as resp:
+                    if resp.status != 200:
+                        return []
+                    text = await resp.text()
+                    proxies = []
+                    for line in text.strip().split('\n'):
+                        line = line.strip()
+                        if not line or '://' not in line:
+                            continue
+                        proto, rest = line.split('://', 1)
+                        if ':' not in rest:
+                            continue
+                        host, port = rest.rsplit(':', 1)
+                        try:
+                            port = int(port)
+                        except ValueError:
+                            continue
+                        proxies.append(Proxy(
+                            url=f"{proto}://{host}:{port}",
+                            protocol=proto, host=host, port=port
+                        ))
+                    logger.info(f"proxifly IR: {len(proxies)} پروکسی ایرانی")
+                    return proxies
+        except Exception as e:
+            logger.warning(f"خطا در proxifly IR: {e}")
+            return []
+
     async def _fetch_proxifly(self) -> List[Proxy]:
         """Fetch از proxifly/free-proxy-list"""
         try:
@@ -354,7 +402,20 @@ class ProxyPool:
                         line = line.strip()
                         if not line or ':' not in line:
                             continue
-                        # proxifly فرمت: ip:port
+                        # proxifly فرمت: http://ip:port یا ip:port
+                        if '://' in line:
+                            # خودش پروتکل داره
+                            proto, rest = line.split('://', 1)
+                            host, port = rest.rsplit(':', 1)
+                            try:
+                                port = int(port)
+                            except ValueError:
+                                continue
+                            proxies.append(Proxy(
+                                url=f"{proto}://{host}:{port}",
+                                protocol=proto, host=host, port=port
+                            ))
+                            continue
                         host, port = line.rsplit(':', 1)
                         try:
                             port = int(port)

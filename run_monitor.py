@@ -138,7 +138,12 @@ async def main():
         return False
 
     # تابع تست پروکسی - درخواست واقعی به API
-    fetcher = JobFetcher(config)
+    # ★ fetcher سریع برای تست: timeout کوتاه (8s) و بدون retry
+    # تا بتونیم ۴۰ پروکسی رو تو زمان محدود GitHub Actions تست کنیم
+    fast_config = dict(config)
+    fast_config['request_timeout_seconds'] = 8
+    fast_config['max_retries'] = 0
+    fast_fetcher = JobFetcher(fast_config)
     final_data = [None]  # برای ذخیره data موفق
 
     def test_proxy(proxy):
@@ -152,7 +157,7 @@ async def main():
             - False در غیر این صورت
         """
         try:
-            data, error = fetcher.fetch(token, proxy_url=proxy.url)
+            data, error = fast_fetcher.fetch(token, proxy_url=proxy.url)
             # 200 = موفق کامل
             if data:
                 final_data[0] = data
@@ -166,7 +171,8 @@ async def main():
 
     # پیدا کردن اولین پروکسی کارکردی
     logger.info("🔍 تست پروکسی‌ها یکی یکی تا پیدا کردن اولین کارکردی...")
-    proxy = await pool.find_working_proxy(test_proxy, max_attempts=15)
+    # ★ همه pool (24 تا) تست می‌شن، نه فقط 15 تا
+    proxy = await pool.find_working_proxy(test_proxy, max_attempts=len(pool.proxies))
 
     if not proxy:
         logger.error("❌ هیچ پروکسی کارکردی پیدا نشد!")
