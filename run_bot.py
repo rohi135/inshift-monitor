@@ -5,14 +5,28 @@
 ==================================================
 این اسکریپت بعد از تموم شدن هر اجرای Shift Monitor اجرا می‌شه
 (workflow_run) و:
-  1. پیام‌ها و دکمه‌های جدید تلگرام رو چک می‌کنه
+  1. پیام‌های جدید تلگرام رو چک می‌کنه
   2. اگه کاربر توکن JWT فرستاده باشه، اون رو به‌عنوان GitHub Secret ذخیره می‌کنه
-  3. با دستور /days می‌شه روزهای شیفت رو انتخاب/تغییر داد:
-     - روزها با کیبورد شیشه‌ای ✅/⬜ انتخاب می‌شن
-     - بعد از «ثبت نهایی»، روزهای جدید در repo variable
-       «FILTER_TARGET_WEEKDAYS» ثبت می‌شن
-     - اجرای بعدی مانیتور (حدود نیم ساعت بعد) روزهای جدید رو چک می‌کنه
-  4. پیام تایید به کاربر می‌فرسته
+  3. با دستور متنی /days می‌شه روزهای شیفت رو عوض کرد:
+     - /days → نمایش روزهای فعلی + راهنما
+     - /days شنبه,دوشنبه,جمعه → ثبت روزهای جدید
+       (فارسی / انگلیسی / عددی، با کامای , یا ،)
+     - /days همه → همه روزهای هفته
+     ربات موقع اجرای بعدی خودش پیام‌ها رو پردازش می‌کنه، اگه
+     روزها تغییر کرده باشن در repo variable «FILTER_TARGET_WEEKDAYS»
+     ثبت می‌کنه و پیام تایید می‌فرسته. اجرای بعدی مانیتور
+     (حدود نیم ساعت بعد) روزهای جدید رو اعمال می‌کنه.
+
+     ★ چرا دستور متنی و نه دکمه شیشه‌ای؟
+       دکمه‌های تلگرام (callback) وقتی جواب می‌دن که یه پروسه‌ی
+       زنده به callback گوش بده. این ربات فقط چند ثانیه بعد از
+       هر چرخه‌ی مانیتور در حال اجراست؛ بین اجراها هیچی «گوش
+       نمی‌ده» و دکمه‌ها مرده‌ی بی‌جواب می‌شن. پیام متنی تو
+       صف تلگرام می‌مونه و اجرای بعدی ربات پردازشش می‌کنه —
+       همون الگویی که برای فرستادن توکن JWT کار می‌کنه.
+
+  4. اگه کاربر روی دکمه‌های قدیمی (منوی قبلی) بزنه، موقع اجرای
+     بعدی ربات یه پیام راهنمای مهاجرت می‌فرسته.
 
 نیازها:
   - GH_PAT secret: Personal Access Token با scope `repo`
@@ -21,7 +35,6 @@
 
 نحوه کار:
   - offset در bot_state.json ذخیره می‌شه تا پیام‌های قبلی دوباره پردازش نشن
-  - روزهای در حال ویرایش هم در bot_state.json (days_selection) ذخیره می‌شن
   - توکن با libsodium encrypt می‌شه قبل از ارسال به GitHub API
 """
 
@@ -78,6 +91,9 @@ WEEKDAYS = {
 }
 # ترتیب نمایش = هفته ایرانی (شنبه تا جمعه)
 WEEKDAY_DISPLAY_ORDER = [5, 6, 0, 1, 2, 3, 4]
+# کوتاه‌های انگلیسی و املاهای جایگزین فارسی
+SHORT_EN = {'sat': 5, 'sun': 6, 'mon': 0, 'tue': 1, 'wed': 2, 'thu': 3, 'fri': 4}
+FA_ALIASES = {'پنجشنبه': 3, 'چارشنبه': 2}
 # نام repo variable که monitor.yml هر بار ازش می‌خونه
 WEEKDAY_VAR_NAME = 'FILTER_TARGET_WEEKDAYS'
 
@@ -170,7 +186,7 @@ def answer_callback(callback_id, text=''):
 
 
 def edit_message(chat_id, message_id, text, reply_markup=None):
-    """ویرایش پیام قبلی (برای آپدیت کیبورد انتخاب روزها)."""
+    """ویرایش پیام قبلی (برای منوهای قدیمی)."""
     if not TELEGRAM_BOT_TOKEN:
         return False
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/editMessageText"
@@ -185,7 +201,7 @@ def edit_message(chat_id, message_id, text, reply_markup=None):
         payload['reply_markup'] = reply_markup
     try:
         r = requests.post(url, json=payload, timeout=10)
-        # «message is not modified» خطای مهمی نیست (کیبورد عوض نشده)
+        # «message is not modified» خطای مهمی نیست
         if r.status_code == 400 and 'message is not modified' in r.text.lower():
             return True
         if r.status_code != 200:
@@ -342,13 +358,26 @@ def set_repo_variable(name, value):
 # کمکی‌های روزهای هفته
 # ============================================================
 def parse_weekday_names(value_str):
-    """تبدیل مقدار variable (مثل 'monday,tuesday,friday' یا '0,1,4' یا فارسی)
-    به لیست اعداد 0-6. لیست خالی یعنی همه روزها."""
-    name_to_num = {eng: n for n, (fa, eng) in WEEKDAYS.items()}
-    name_to_num.update({fa: n for n, (fa, eng) in WEEKDAYS.items()})
+    """تبدیل رشته روزها ('شنبه،دوشنبه' / 'monday,tuesday' / '0,1,4' / ترکیبی)
+    به لیست اعداد 0-6. لیست خالی یعنی هیچ روز قابل تشخیصی نبود."""
+    if not value_str:
+        return []
+
+    # کامای فارسی «،» و دیگر جداکننده‌ها → کامای انگلیسی
+    s = str(value_str).replace('،', ',').replace('؛', ',').replace('؛', ',')
+
+    name_to_num = {}
+    for n, (fa, eng) in WEEKDAYS.items():
+        name_to_num[eng] = n
+        name_to_num[fa] = n
+    name_to_num.update(SHORT_EN)
+    name_to_num.update(FA_ALIASES)
+
     result = set()
-    for part in (value_str or '').split(','):
+    for part in s.split(','):
         p = part.strip().lower()
+        # نرمال‌سازی حروف عربی → فارسی (ي → ی، ك → ک)
+        p = p.replace('ي', 'ی').replace('ك', 'ک')
         if not p:
             continue
         if p in name_to_num:
@@ -378,90 +407,143 @@ def format_registered_fa(raw_value):
     return '، '.join(WEEKDAYS[n][0] for n in WEEKDAY_DISPLAY_ORDER if n in parsed)
 
 
-def get_current_selection(state):
-    """روزهای در حال ویرایش (days_selection داخل state).
-
-    اگه وجود نداشت، از repo variable ثبت‌شده در GitHub خونده می‌شه.
-    مقدار خالی/غیرقابل‌خوندن = همه روزها."""
-    sel = state.get('days_selection')
-    if isinstance(sel, list):
-        parsed = set()
-        for n in sel:
-            try:
-                v = int(n)
-            except (TypeError, ValueError):
-                continue
-            if 0 <= v <= 6:
-                parsed.add(v)
-        return parsed
-
-    # fallback: خوندن از repo variable (خالی = همه روزها)
-    raw = get_repo_variable(WEEKDAY_VAR_NAME)
-    if raw is None or not raw.strip():
-        return set(WEEKDAYS.keys())
-    parsed = parse_weekday_names(raw)
-    return set(parsed) if parsed else set(WEEKDAYS.keys())
+def valid_days_line():
+    """سطر نام‌های مجاز روزها برای پیام راهنما."""
+    return '، '.join(WEEKDAYS[n][0] for n in WEEKDAY_DISPLAY_ORDER)
 
 
-def build_days_keyboard(selected):
-    """ساخت کیبورد شیشه‌ای انتخاب روزها. selected = مجموعه اعداد 0-6."""
-    kb = []
-    row = []
-    for n in WEEKDAY_DISPLAY_ORDER:
-        fa = WEEKDAYS[n][0]
-        mark = '✅' if n in selected else '⬜'
-        row.append({'text': f'{mark} {fa}', 'callback_data': f'day:{n}'})
-        if len(row) == 2:
-            kb.append(row)
-            row = []
-    if row:
-        kb.append(row)
-    kb.append([{'text': '💾 ثبت نهایی', 'callback_data': 'days_save'}])
-    kb.append([
-        {'text': '✅ انتخاب همه', 'callback_data': 'days_all'},
-        {'text': '❌ انصراف', 'callback_data': 'days_cancel'},
-    ])
-    return {'inline_keyboard': kb}
-
-
-def days_menu_text(selected):
-    """متن پیام منوی انتخاب روزها."""
+# ============================================================
+# متن‌های پیام‌های /days
+# ============================================================
+def days_info_text(current_fa):
     return (
         "📅 <b>روزهای شیفت</b>\n\n"
-        "روزهایی که می‌خوای ربات برات شیفت برداره رو با لمس دکمه‌ها انتخاب کن.\n"
-        "✅ = انتخاب‌شده | ⬜ = غیرفعال\n\n"
-        f"روزهای انتخاب‌شده: <b>{format_selection_fa(selected)}</b>\n\n"
-        "بعد از اتمام انتخاب، <b>💾 ثبت نهایی</b> رو بزن.\n"
-        "⚠️ بعد از ثبت، از اجرای بعدی مانیتور (حدود نیم ساعت دیگه)\n"
-        "روزهای جدید اعمال می‌شن."
+        f"روزهای ثبت‌شده فعلی: <b>{current_fa}</b>\n\n"
+        "<b>برای تغییر، روزهای جدید رو همراه دستور بفرست:</b>\n"
+        "<code>/days شنبه،دوشنبه،جمعه</code>\n"
+        "<code>/days monday,tuesday,friday</code>\n"
+        "<code>/days 0,1,4</code>\n"
+        "<code>/days همه</code>  ← هر ۷ روز هفته\n\n"
+        f"نام‌های مجاز: {valid_days_line()}\n"
+        "(جداساز: کاما , یا ،)\n\n"
+        "ℹ️ پیام‌هام وقتی پردازش می‌شن که اجرای بعدی‌ام باشه —"
+        " بعد از هر چرخه‌ی مانیتور (حدود هر ۳۰ دقیقه) —"
+        " و جواب رو همون موقع می‌گیری.\n"
+        "بعد از ثبت، اجرای بعدی مانیتور روزهای جدید رو اعمال می‌کنه."
     )
 
 
-def send_days_menu(selected):
-    """ارسال منوی انتخاب روزها همراه کیبورد شیشه‌ای."""
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        return False
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {
-        'chat_id': TELEGRAM_CHAT_ID,
-        'text': days_menu_text(selected),
-        'parse_mode': 'HTML',
-        'disable_web_page_preview': True,
-        'reply_markup': build_days_keyboard(selected),
-    }
-    try:
-        r = requests.post(url, json=payload, timeout=10)
-        return r.status_code == 200
-    except Exception as e:
-        logger.error(f"خطا در ارسال منوی روزها: {e}")
-        return False
+def days_confirm_text(old_raw, new_days):
+    old_fa = format_registered_fa(old_raw)
+    new_fa = format_selection_fa(new_days)
+    return (
+        "✅ <b>روزهای شیفت آپدیت و ثبت شد!</b>\n\n"
+        f"روزهای قبلی: {old_fa}\n"
+        f"روزهای جدید: <b>{new_fa}</b>\n\n"
+        "از اجرای بعدی مانیتور (حدود نیم ساعت دیگه)،\n"
+        "شیفت‌ها فقط برای روزهای جدید چک می‌شن."
+    )
+
+
+def days_no_change_text(new_days):
+    return (
+        "ℹ️ <b>هیچ تغییری نبود.</b>\n\n"
+        f"روزهای فعلی همون <b>{format_selection_fa(new_days)}</b> هستن"
+        " — چیزی ثبت نشد."
+    )
+
+
+def days_invalid_text(args):
+    return (
+        "❌ <b>روزهای قابل تشخیص نبودن.</b>\n\n"
+        f"دریافت شد: <code>{args[:120]}</code>\n\n"
+        "فرمت درست:\n"
+        "<code>/days شنبه،دوشنبه،جمعه</code>\n\n"
+        f"نام‌های مجاز: {valid_days_line()}\n"
+        "(یا معادل انگلیسی/عددی — جداساز: , یا ،)"
+    )
+
+
+def days_error_text():
+    return (
+        "❌ <b>خطا در ثبت روزهای شیفت!</b>\n\n"
+        "repo variable آپدیت نشد. لاگ‌های GitHub Actions رو چک کن\n"
+        "و دوباره دستور /days رو بفرست."
+    )
 
 
 # ============================================================
-# پردازش callback های کیبورد روزها
+# دستور /days (متنی)
 # ============================================================
+def handle_days_command(args):
+    """پردازش دستور متنی /days.
+
+    args = رشته بعد از کلمه‌ی /days (ممکنه خالی باشه).
+
+    جریان:
+      1. /days بدون آرگومان → نمایش روزهای فعلی + راهنما
+      2. /days <روزها> → parse و مقایسه با روزهای ثبت‌شده:
+         - عوض نشده → پیام «هیچ تغییری نبود»
+         - عوض شده → ثبت در repo variable + پیام تایید (قبل/بعد)
+    """
+    logger.info(f"📅 دستور /days (args: {args!r})")
+
+    old_raw = get_repo_variable(WEEKDAY_VAR_NAME)
+
+    # ---- 1) بدون آرگومان: نمایش وضعیت فعلی ----
+    if not args:
+        current_fa = format_registered_fa(old_raw)
+        send_message(days_info_text(current_fa))
+        return
+
+    # ---- 2) «همه» → هر ۷ روز هفته ----
+    a = args.strip().lower()
+    # نرمال‌سازی حروف عربی برای «همه»
+    a_norm = a.replace('ي', 'ی').replace('ك', 'ک')
+    if a in ('all', 'everyday') or a_norm in ('همه', 'همه روزها', 'هر روز'):
+        new_days = set(WEEKDAYS.keys())
+    else:
+        new_days = set(parse_weekday_names(args))
+        if not new_days:
+            send_message(days_invalid_text(args))
+            logger.warning(f"✗ روزهای نامعتبر: {args!r}")
+            return
+
+    # ---- 3) مقایسه با روزهای ثبت‌شده ----
+    if old_raw is not None:
+        old_days = parse_weekday_names(old_raw)
+        # variable خالی در مانیتور یعنی همه روزها
+        old_set = set(old_days) if old_days else set(WEEKDAYS.keys())
+        if old_set == new_days:
+            send_message(days_no_change_text(new_days))
+            logger.info(f"ℹ️ روزها عوض نشده بودن: {sorted(new_days)}")
+            return
+
+    # ---- 4) ثبت روزهای جدید ----
+    new_value = weekday_numbers_to_var_value(new_days)
+    if set_repo_variable(WEEKDAY_VAR_NAME, new_value):
+        send_message(days_confirm_text(old_raw, new_days))
+        logger.info(f"✓ روزهای شیفت ثبت شد: {new_value} (قبلاً: {old_raw or 'خالی'})")
+    else:
+        send_message(days_error_text())
+
+
+# ============================================================
+# callback های قدیمی (منوی دکمه‌ای نسخه قبل)
+# ============================================================
+LEGACY_MENU_TEXT = (
+    "⚠️ <b>منوی دکمه‌ای قدیمی</b>\n\n"
+    "این منو دیگه استفاده نمی‌شه — دکمه‌ها فقط وقتی جواب می‌دن که"
+    " ربات در حال اجرا باشه، ولی من فقط بعد از هر چرخه‌ی مانیتور"
+    " (هر ~۳۰ دقیقه) چند ثانیه اجرا می‌شم.\n\n"
+    "برای انتخاب روزهای شیفت، <b>دستور متنی</b> بفرست:\n"
+    "<code>/days شنبه،دوشنبه،جمعه</code>\n\n"
+    "راهنمای کامل: /days"
+)
+
+
 def handle_callback_query(update, state):
-    """پردازش دکمه‌های کیبورد انتخاب روزهای شیفت (callback_query)."""
+    """پردازش callback از منوی دکمه‌ای قدیمی → پیام مهاجرت به دستور متنی."""
     cb = update['callback_query']
     cb_id = cb.get('id', '')
     msg = cb.get('message') or {}
@@ -475,131 +557,48 @@ def handle_callback_query(update, state):
         answer_callback(cb_id)
         return
 
-    logger.info(f"🔘 callback: {data}")
+    logger.info(f"🔘 callback (منوی قدیمی): {data}")
 
-    # ---- لمس یه روز: انتخاب / لغو انتخاب ----
-    if data.startswith('day:'):
-        try:
-            n = int(data.split(':', 1)[1])
-        except (TypeError, ValueError):
-            answer_callback(cb_id, '⚠️ روز نامعتبر')
-            return
-        if n not in WEEKDAYS:
-            answer_callback(cb_id, '⚠️ روز نامعتبر')
-            return
-
-        selected = get_current_selection(state)
-        if n in selected:
-            selected.discard(n)
-            answer_callback(cb_id, f'⬜ {WEEKDAYS[n][0]} حذف شد')
-        else:
-            selected.add(n)
-            answer_callback(cb_id, f'✅ {WEEKDAYS[n][0]} اضافه شد')
-
-        state['days_selection'] = sorted(selected)
-        save_bot_state(state)
-        # آپدیت کیبورد روی همون پیام
-        edit_message(chat_id, message_id, days_menu_text(selected), build_days_keyboard(selected))
-        return
-
-    # ---- انتخاب همه روزها ----
-    if data == 'days_all':
-        selected = set(WEEKDAYS.keys())
-        state['days_selection'] = sorted(selected)
-        save_bot_state(state)
-        answer_callback(cb_id, '✅ همه روزها انتخاب شد')
-        edit_message(chat_id, message_id, days_menu_text(selected), build_days_keyboard(selected))
-        return
-
-    # ---- ثبت نهایی ----
-    if data == 'days_save':
-        selected = get_current_selection(state)
-
-        # حداقل یه روز باید انتخاب باشه (انتخاب خالی با فیلتر مانیتور سازگار نیست:
-        # مقدار خالی در مانیتور یعنی «همه روزها»، پس صفر روز معنی نداره)
-        if not selected:
-            answer_callback(cb_id, '⚠️ حداقل یه روز باید انتخاب بشه!')
-            edit_message(chat_id, message_id, days_menu_text(selected), build_days_keyboard(selected))
-            return
-
-        # روزهای فعلیِ ثبت‌شده رو بخون
-        old_raw = get_repo_variable(WEEKDAY_VAR_NAME)
-        if old_raw is None:
-            old_set = None  # نامشخص (خطای API)
-        else:
-            old_days = parse_weekday_names(old_raw)
-            # variable خالی در مانیتور یعنی همه روزها
-            old_set = set(old_days) if old_days else set(WEEKDAYS.keys())
-
-        # ★ چک اینکه تغییری نسبت به قبل بوده یا نه
-        if old_set is not None and old_set == selected:
-            state.pop('days_selection', None)
-            save_bot_state(state)
-            answer_callback(cb_id, 'هیچ تغییری نبود')
-            edit_message(
-                chat_id, message_id,
-                f"📅 <b>روزهای شیفت</b>\n\n"
-                f"روزهای فعلی: <b>{format_selection_fa(selected)}</b>\n\n"
-                f"هیچ تغییری ثبت نشد — همون روزهای قبلی فعاله."
-            )
-            return
-
-        # ★ تغییر کرده → ثبت روزهای جدید در repo variable
-        new_value = weekday_numbers_to_var_value(selected)
-        if set_repo_variable(WEEKDAY_VAR_NAME, new_value):
-            state.pop('days_selection', None)
-            save_bot_state(state)
-            answer_callback(cb_id, '✅ ثبت شد')
-            edit_message(
-                chat_id, message_id,
-                f"📅 <b>روزهای شیفت ثبت شد</b>\n\n"
-                f"روزهای جدید: <b>{format_selection_fa(selected)}</b>\n\n"
-                f"از اجرای بعدی مانیتور (حدود نیم ساعت دیگه) اعمال می‌شن."
-            )
-            # پیام تایید جداگانه با قبل/بعد
-            old_fa = format_registered_fa(old_raw)
-            send_message(
-                "✅ <b>روزهای شیفت آپدیت و ثبت شد!</b>\n\n"
-                f"روزهای قبلی: {old_fa}\n"
-                f"روزهای جدید: <b>{format_selection_fa(selected)}</b>\n\n"
-                "از اجرای بعدی مانیتور (حدود نیم ساعت دیگه)،\n"
-                "شیفت‌ها فقط برای روزهای جدید چک می‌شن.",
-                parse_mode='HTML'
-            )
-            logger.info(f"✓ روزهای شیفت آپدیت شد: {new_value} (قبلاً: {old_raw or 'خالی'})")
-        else:
-            answer_callback(cb_id, '❌ خطا در ثبت!')
-            send_message(
-                "❌ <b>خطا در ثبت روزهای شیفت!</b>\n\n"
-                "repo variable آپدیت نشد. لاگ‌های GitHub Actions رو چک کن.\n"
-                "دوباره «💾 ثبت نهایی» رو بزن.",
-                parse_mode='HTML'
-            )
-        return
-
-    # ---- انصراف ----
-    if data == 'days_cancel':
+    # پاک‌سازی state قدیمی منوی دکمه‌ای (اگه باشه)
+    if 'days_selection' in state:
         state.pop('days_selection', None)
         save_bot_state(state)
-        answer_callback(cb_id, 'انصراف ثبت شد')
-        edit_message(
-            chat_id, message_id,
-            "❌ <b>تغییرات روزها انصراف خورد.</b>\n"
-            "روزهای قبلی همون فعاله.\n\n"
-            "برای شروع دوباره: /days"
-        )
-        return
 
-    # callback ناشناخته
-    answer_callback(cb_id)
+    answer_callback(cb_id, 'دکمه‌ها فقط موقع اجرای ربات جواب می‌دن — از /days متنی استفاده کن')
+    ok = edit_message(chat_id, message_id, LEGACY_MENU_TEXT)
+    if not ok:
+        # اگه منوی قدیمی قابل ویرایش نبود، پیام جداگانه بفرست
+        send_message(LEGACY_MENU_TEXT)
 
 
 # ============================================================
 # پردازش یک update تلگرام (پیام)
 # ============================================================
+def extract_command(text):
+    """جداسازی اسم دستور و آرگومان‌ها.
+
+    مثال‌ها:
+      '/days شنبه،دوشنبه'      → ('/days', 'شنبه،دوشنبه')
+      '/days@my_bot شنبه'      → ('/days', 'شنبه')   (در گروه‌ها)
+      '/help'                   → ('/help', '')
+    """
+    parts = text.split(maxsplit=1)
+    if not parts:
+        return '', ''
+    cmd = parts[0].split('@')[0]
+    args = parts[1].strip() if len(parts) > 1 else ''
+    return cmd, args
+
+
+def get_registered_days_for_status():
+    """روزهای ثبت‌شده فعلی برای نمایش در /status."""
+    raw = get_repo_variable(WEEKDAY_VAR_NAME)
+    return format_registered_fa(raw)
+
+
 def handle_update(update, state):
-    """پردازش یک update: اول callback (دکمه‌ها) بعد پیام متنی."""
-    # دکمه‌های کیبورد روزها
+    """پردازش یک update: اول callback (دکمه‌های قدیمی) بعد پیام متنی."""
+    # دکمه‌های منوی قدیمی
     if 'callback_query' in update:
         handle_callback_query(update, state)
         return
@@ -616,27 +615,33 @@ def handle_update(update, state):
         logger.warning(f"چت غیرمجاز: {chat_id}")
         return
 
+    # پیام متنی نیست (عکس و…) → نادیده بگیر
+    if not text:
+        return
+
+    cmd, args = extract_command(text)
+
     # دستورات
-    if text == '/start':
+    if cmd == '/start':
         send_message(
             "👋 سلام!\n\n"
             "من ربات مانیتور شیفت هستم.\n"
             "هر زمان توکن منقضی شد، فقط بفرستش برام.\n\n"
             "📖 /help - راهنما\n"
             "📊 /status - وضعیت توکن\n"
-            "📅 /days - انتخاب روزهای شیفت"
+            "📅 /days - روزهای شیفت"
         )
 
-    elif text == '/help':
+    elif cmd == '/help':
         send_message(
             "📖 <b>راهنما</b>\n\n"
             "<b>📅 روزهای شیفت (/days)</b>\n"
             "روزهایی که ربات برات شیفت برداره رو خودت انتخاب کن:\n"
-            "1. دستور <code>/days</code> رو بفرست\n"
-            "2. روی روزها بزن تا ✅ / ⬜ بشن\n"
-            "3. «💾 ثبت نهایی» رو بزن\n\n"
-            "روزهای جدید در repo variable ذخیره می‌شه و\n"
-            "از اجرای بعدی مانیتور (هر نیم ساعت) اعمال می‌شه.\n\n"
+            "• <code>/days</code> → دیدن روزهای فعلی و راهنما\n"
+            "• <code>/days شنبه،دوشنبه،جمعه</code> → ثبت روزهای جدید\n"
+            "• <code>/days همه</code> → هر ۷ روز هفته\n\n"
+            "روزهای جدید موقع اجرای بعدی‌ام ثبت می‌شن و اجرای بعدی"
+            " مانیتور (هر ~۳۰ دقیقه) اعمالشون می‌کنه.\n\n"
             "<b>🔑 چطور توکن جدید بگیرم؟</b>\n"
             "1. با مرورگر Kiwi وارد shift-portal.example.com شو\n"
             "2. لاگین کن و برو به صفحه Jobs\n"
@@ -647,11 +652,14 @@ def handle_update(update, state):
             "7. تب Headers → Request Headers\n"
             "8. مقدار <code>Authorization</code> رو کپی کن\n"
             "9. همینجا بفرست برام\n\n"
-            "توکن خودکار در GitHub Secrets ذخیره می‌شه.",
+            "توکن خودکار در GitHub Secrets ذخیره می‌شه.\n\n"
+            "📌 <b>نکته:</b> من فقط بعد از هر چرخه‌ی مانیتور اجرا می‌شم"
+            " (هر ~۳۰ دقیقه)؛ پس جواب پیام‌هام با تأخیر می‌رسه."
+            " برای همین تعامل با من با پیام متنی کار می‌کنه، نه دکمه.",
             parse_mode='HTML'
         )
 
-    elif text == '/status':
+    elif cmd == '/status':
         # بررسی توکن فعلی
         current_token = os.getenv('PORTAL_TOKEN', '')
         if current_token and is_valid_jwt(current_token):
@@ -678,15 +686,11 @@ def handle_update(update, state):
         else:
             send_message("❌ توکن معتبر نیست یا تنظیم نشده.")
 
-    elif text.split('@')[0] == '/days':
-        # ★ منوی انتخاب روزهای شیفت
-        selected = get_current_selection(state)
-        state['days_selection'] = sorted(selected)
-        save_bot_state(state)
-        send_days_menu(selected)
-        logger.info(f"📅 منوی روزها ارسال شد. انتخاب فعلی: {sorted(selected)}")
+    elif cmd == '/days':
+        # ★ دستور متنی انتخاب روزهای شیفت
+        handle_days_command(args)
 
-    elif text.startswith('/'):
+    elif cmd.startswith('/'):
         send_message("دستور ناشناخته. /help رو بزن.")
 
     else:
@@ -736,12 +740,6 @@ def handle_update(update, state):
             )
 
 
-def get_registered_days_for_status():
-    """روزهای ثبت‌شده فعلی برای نمایش در /status."""
-    raw = get_repo_variable(WEEKDAY_VAR_NAME)
-    return format_registered_fa(raw)
-
-
 # ============================================================
 # تابع اصلی
 # ============================================================
@@ -753,6 +751,12 @@ def main():
         return
 
     state = load_bot_state()
+
+    # پاک‌سازی state قدیمی منوی دکمه‌ای (نسخه قبل)
+    if 'days_selection' in state:
+        state.pop('days_selection', None)
+        save_bot_state(state)
+        logger.info("✓ state قدیمی منوی دکمه‌ای پاک شد.")
 
     # ============================================================
     # چک انقضای توکن
