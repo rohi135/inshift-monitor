@@ -1,4 +1,9 @@
 {
-  "offset": 905089294,
-  "sent_warnings": {}
+  "offset": 905089295,
+  "sent_warnings": {},
+  "days_selection": [
+    0,
+    1,
+    4
+  ]
 }
